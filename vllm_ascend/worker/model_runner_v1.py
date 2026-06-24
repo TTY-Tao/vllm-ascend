@@ -80,6 +80,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.worker.utils import select_common_block_size
 
+from vllm_ascend.debug_utils import get_rank_debug_logger, log_section_profile, get_vllm_custom_logger
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 
 if vllm_version_is("0.21.0"):
@@ -192,7 +193,6 @@ PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
 
 
 SEQ_LEN_WITH_MAX_PA_WORKSPACE = 6144
-
 
 @dataclass
 class GraphCaptureContext:
@@ -393,6 +393,18 @@ class NPUModelRunner(GPUModelRunner):
             use_sparse=self.use_sparse,
             use_mm_prefix=self.model_config is not None
             and self.model_config.is_mm_prefix_lm,
+        )
+
+        # added by taotianyi at 2026-06-22, for debug purpose
+        custom_logger = get_vllm_custom_logger()
+        custom_logger.info(
+            "NPUModelRunner init: configured block_size=%d, "
+            "attn_backend=%s, use_mla=%s, use_sparse=%s, use_compress=%s",
+            self.block_size,
+            type(self.attn_backend).__name__,
+            self.model_config.use_mla,
+            self.use_sparse,
+            self.use_compress,
         )
 
         # reinit valid_sampled_token_count_cpu with torch.int64 dtype
@@ -2038,6 +2050,22 @@ class NPUModelRunner(GPUModelRunner):
                     num_scheduled_tokens_np,
                 )
 
+                # added by taotianyi at 2026-06-22, for debug purpose
+                custom_logger = get_vllm_custom_logger()
+                custom_logger.info(
+                    "execute_model: attn_state=%s, num_reqs=%d, "
+                    "total_scheduled_tokens=%d, attn_backend=%s, "
+                    "req_ids=%s, num_computed_tokens=%s, "
+                    "num_scheduled_tokens=%s",
+                    self.attn_state.name, num_reqs,
+                    total_num_scheduled_tokens, type(self.attn_backend).__name__,
+                    list(req_ids[:num_reqs]),
+                    self.input_batch.num_computed_tokens_cpu[
+                        :num_reqs
+                    ].tolist(),
+                    num_scheduled_tokens_np.tolist(),
+                )
+
                 num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
                 if self.pcp_size > 1:
                     num_tokens_unpadded = self.pcp_manager.total_num_sampled_tokens_pcp
@@ -2065,6 +2093,7 @@ class NPUModelRunner(GPUModelRunner):
                     use_cascade_attn=cascade_attn_prefix_lens is not None,
                     force_eager=self.model_config.enforce_eager,
                     num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
+                    align_compress_tokens=True,  # added by taotianyi at 2026-06-22, for debug purpose for deepseek v4 model
                 )
 
                 logger.debug(
@@ -2158,6 +2187,13 @@ class NPUModelRunner(GPUModelRunner):
                     # Currently, Graph Mode and SP will both pad num_tokens,
                     # Another possible condition is num_tokens_padded != num_tokens_unpadded
                     # but this scope is way too big and the consequences are unpredictable
+                    ## interpreted by taotianyi at 2026-06-22, for debug purpose
+                    # For DeepSeek V4, (DSA/MLA) the token count is padded to chunked prefill size only in the token buffer dimension; 
+                    # the attention/indexer kernels run per actual request from query_start_loc. 
+                    # 注意 DSA 的 attention 和 indexer 要按真实 request（query_start_loc 逐请求）运行的
+                    # token 维度 padding 到 256, 这样按 chunked prefill size padding 只作用在 token buffer 维度, 等价于原来 8-padding 的安全行为，只是 buffer 更大
+                    # （embedding/RMSNorm/MoE 按 256 行跑、indexer/compressor 的 tiling 对齐），而 attention/indexer 的 per-request 寻址保持 [0,5] 一致
+                    # 否则会报 npu kernel error: MTE address out of range / aclnnRmsNorm 507015 aicore exception
                     num_reqs_padded = self._pad_query_start_loc_for_fia(
                         num_tokens_padded, num_reqs_padded, num_reqs, cudagraph_mode, batch_desc.num_reqs
                     )
@@ -2201,6 +2237,18 @@ class NPUModelRunner(GPUModelRunner):
                 intermediate_tensors,
             )
 
+            # added by taotianyi at 2026-06-22, for debug purpose for deepseek v4 model
+            # self.use_compress 是 deepseek-v4 model 的处理标识
+            if self.use_compress and num_tokens_padded > num_tokens_unpadded:
+                # The DSA RoPE table lookup reads positions[:num_input_tokens]
+                # and the embedding + RMSNorm layers process
+                # input_ids[:num_input_tokens]. Stale values left in the padding
+                # region cause an out-of-range RoPE gather and an aclnnRmsNorm
+                # aicore exception, so zero the padding region before forward.
+                self.positions[num_tokens_unpadded:num_tokens_padded].fill_(0)
+                if input_ids is not None:
+                    self.input_ids.gpu[num_tokens_unpadded:num_tokens_padded].fill_(0)
+
             # update global cos, sin
             update_cos_sin(positions)
 
@@ -2228,6 +2276,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # Run forward pass
         clear_kv_metadata = self.speculative_config is None
+        _forward_start = time.perf_counter()
         with (
             record_function_or_nullcontext("forward"),
             set_ascend_forward_context(
@@ -2256,6 +2305,7 @@ class NPUModelRunner(GPUModelRunner):
             hidden_states = self._model_forward(
                 num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
             )
+        _forward_end = time.perf_counter()
         with record_function_or_nullcontext("post process"):
             aux_hidden_states = None
             if self.use_aux_hidden_state_outputs:
@@ -2312,6 +2362,47 @@ class NPUModelRunner(GPUModelRunner):
                 logits = broadcasted["logits"]
 
             # Apply structured output bitmasks if present
+
+            # added by taotianyi 2026-06-22, for debug purpose
+            _logits_end = time.perf_counter()
+            forward_ms = (_forward_end - _forward_start) * 1000
+            custom_logger = get_vllm_custom_logger()
+            custom_print = custom_logger.warning if forward_ms > 500 else custom_logger.info
+            custom_print(
+                    "forward timing: forward_ms=%.2f, logits_ms=%.2f, attn_state=%s, cudagraph_mode=%s, num_tokens_padded=%d", 
+                    forward_ms, (_logits_end - _forward_end) * 1000,
+                    self.attn_state.name, cudagraph_mode, num_tokens_padded,
+                )
+            # Per-section NPU timing (no-op unless VLLM_ASCEND_DEBUG_PROFILE=1).
+            log_section_profile(
+                prefix=(
+                    f"req_ids={list(req_ids[:num_reqs])} attn_state={self.attn_state.name} "
+                    f"num_tokens_padded={num_tokens_padded} forward_ms="
+                    f"{(_forward_end - _forward_start) * 1000:.2f}"
+                )
+            )
+
+            # added by taotianyi 2026-06-22, for debug purpose
+            if torch.distributed.is_initialized():
+                _rank_logger = get_rank_debug_logger()
+                _rank_logger_print = _rank_logger.warning if forward_ms > 500 else _rank_logger.info
+                # 如果前向传播时长超过 500ms, 打印告警日志
+                _rank_logger_print(
+                    "execute_model: req_ids=%s attn_state=%s "
+                    "num_reqs=%d total_scheduled_tokens=%d "
+                    "forward_ms=%.2f logits_ms=%.2f "
+                    "attn_backend=%s cudagraph_mode=%s "
+                    "num_tokens_padded=%d cached_tokens=%s "
+                    "num_scheduled_tokens=%s",
+                    list(req_ids[:num_reqs]),
+                    self.attn_state.name,
+                    num_reqs, total_num_scheduled_tokens,
+                    forward_ms, (_logits_end - _forward_end) * 1000,
+                    self.attn_backend.__name__,
+                    cudagraph_mode, num_tokens_padded,
+                    self.input_batch.num_computed_tokens_cpu[:num_reqs].tolist(),
+                    num_scheduled_tokens_np.tolist(),
+                )
             self.execute_model_state = ExecuteModelState(
                 scheduler_output,
                 logits,
@@ -2510,6 +2601,29 @@ class NPUModelRunner(GPUModelRunner):
         if self.ascend_config.profiling_chunk_config.need_timing and hasattr(self, '_execution_start_time'):
             self._sync_device()
             model_runner_output.execution_time_ms = (time.perf_counter() - self._execution_start_time) * 1000.0
+
+        # added by taotianyi 2026-06-22, for debug propose for decode output
+        # Todo 当前问题 execution_time_ms 值永远为 0.0, 有缺陷
+        execution_time_ms = getattr(model_runner_output, "execution_time_ms", 0.0)
+        if execution_time_ms > 100:
+            lst = list(req_ids_output_copy)
+            custom_logger = get_vllm_custom_logger()
+            custom_logger.debug(
+                "sample_tokens complete: req_ids=%s, num_reqs=%d, "
+                "attn_state=%s, execution_time_ms=%.2f",
+                lst, len(lst),
+                self.attn_state.name if hasattr(self, "attn_state") else "unknown",
+                execution_time_ms,
+            )
+            if torch.distributed.is_initialized():
+                _rank_logger = get_rank_debug_logger()
+                _rank_logger.debug(
+                    "sample_tokens complete: req_ids=%s num_reqs=%d "
+                    "attn_state=%s execution_time_ms=%.2f",
+                    lst, len(lst),
+                    self.attn_state.name if hasattr(self, "attn_state") else "unknown",
+                    execution_time_ms,
+                )
 
         if self.dynamic_eplb:
             self.eplb_updator.forward_end()
@@ -2858,6 +2972,7 @@ class NPUModelRunner(GPUModelRunner):
         force_has_lora: bool | None = None,
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
+        align_compress_tokens: bool = False,  # added by taotianyi at 2026-06-22, for debug purpose
     ) -> tuple[CUDAGraphMode, BatchDescriptor, bool, torch.Tensor | None, CUDAGraphStat | None]:
         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
         is_all_decode = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
@@ -2922,6 +3037,29 @@ class NPUModelRunner(GPUModelRunner):
                 # Assert to make sure the agreed upon token count is correct otherwise
                 # num_tokens_across_dp will no-longer be valid
                 assert batch_descriptor.num_tokens == num_tokens_padded
+
+        ## added by taotianyi at 2026-06-22, for debug purpose for deepseek v4 model
+        # 原 padding 粒度是 tensor_parallel_size = 8 不是 256, req 维度上还会再经过 _pad_query_start_loc_for_fia 对齐。
+        # 经测试, deepseek v4 model 在做 prefill 计算时，compressed attention kernel 在 1072/2176 这种长度下效率远低于 8192, 于是 forward 时间被拉长（4000ms+）。
+        # for DeepSeek V4 (compressed/DSA attention) eager-mode kernels are far more efficient when the per-step scheduled token count is aligned. 
+        # We align to the configured `max_num_batched_tokens` (--max-num-batched-tokens) rather than a hardcoded boundary.
+        deepseek_v4_token_pad_align = self.max_num_tokens
+        if (
+            align_compress_tokens
+            and self.use_compress
+            and cudagraph_mode == CUDAGraphMode.NONE
+            and num_tokens_across_dp is None  # do not desync DP-coordinated counts
+            and num_tokens_padded % deepseek_v4_token_pad_align != 0
+        ):
+            origin_num_tokens_padded = num_tokens_padded
+            num_tokens_padded = round_up(num_tokens_padded, deepseek_v4_token_pad_align)
+            if torch.distributed.is_initialized():
+                _rank_logger = get_rank_debug_logger()
+                _rank_logger.warning("execute_model: deepseek_v4_token_pad_align = %d, current num_tokens_padded = %d, for deekseep v4 model num_tokens_padded = %d", 
+                            deepseek_v4_token_pad_align, origin_num_tokens_padded, num_tokens_padded)
+            batch_descriptor = BatchDescriptor(num_tokens_padded)
+        ## added by taotianyi at 2026-06-22 end
+
         cudagraph_stats = None
         if self.vllm_config.observability_config.cudagraph_metrics:
             cudagraph_stats = CUDAGraphStat(

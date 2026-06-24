@@ -47,7 +47,7 @@ from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.utils import ConstantList, record_function_or_nullcontext
 
 from vllm_ascend.utils import vllm_version_is
-
+from vllm_ascend.debug_utils import get_vllm_custom_logger
 
 # `spec_manager_map` in single_type_kv_cache_manager is a module-level dict
 # whose keys are class objects bound at import time.  When the async
@@ -154,6 +154,14 @@ class RecomputeScheduler(Scheduler):
                 request.spec_token_ids = [PLACEHOLDER_TOKEN_ID] * self.num_spec_tokens
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            # added by taotianyi at 2026-06-22, for debug purpose
+            custom_logger = get_vllm_custom_logger()
+            custom_logger.info(
+                "add_request: request_id=%s, num_prompt_tokens=%d, num_tokens=%d",
+                request.request_id,
+                request.num_prompt_tokens,
+                request.num_tokens,
+            )
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
 
@@ -502,6 +510,22 @@ class RecomputeScheduler(Scheduler):
                     # Total computed tokens (local + external).
                     num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
                     assert num_computed_tokens <= request.num_tokens
+
+                    # added by taotianyi at 2026-06-22, for debug purpose
+                    custom_logger = get_vllm_custom_logger()
+                    custom_logger.info(
+                        "scheduler prefix cache: request_id=%s, "
+                        "num_tokens=%d, num_prompt_tokens=%d, "
+                        "local_cached_tokens=%d, "
+                        "external_cached_tokens=%d, "
+                        "total_computed_tokens=%d",
+                        request.request_id,
+                        request.num_tokens,
+                        request.num_prompt_tokens,
+                        num_new_local_computed_tokens,
+                        num_external_computed_tokens,
+                        num_computed_tokens,
+                    )
 
                     if request.prefill_stats is not None:
                         request.prefill_stats.set(
